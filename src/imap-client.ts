@@ -11,6 +11,7 @@
 
 import { ImapFlow, ImapFlowOptions, FetchMessageObject } from "imapflow";
 import { simpleParser, ParsedMail } from "mailparser";
+import { safeMessageDate, toIsoOrNull } from "./safe-date.js";
 
 export interface ImapAuth {
   host: string;
@@ -142,15 +143,17 @@ export class ImapClient {
       if (opts.unreadOnly) {
         const found = await client.search({ seen: false }, { uid: true });
         const arr = Array.isArray(found) ? found : [];
-        uids = arr.slice(-limit).reverse();
+        uids = arr.slice(-limit);
       } else {
         // Fetch the newest `limit` by sequence number.
         const from = Math.max(1, total - limit + 1);
         const messages = await this.fetchRange(client, `${from}:*`, false);
-        return messages.reverse();
+        return sortNewestFirst(messages);
       }
       if (uids.length === 0) return [];
-      return await this.fetchRange(client, uids.join(","), true);
+      return sortNewestFirst(
+        await this.fetchRange(client, uids.join(","), true)
+      );
     } finally {
       lock.release();
     }
@@ -179,8 +182,10 @@ export class ImapClient {
       const found = await client.search(query, { uid: true });
       const uids = Array.isArray(found) ? found : [];
       if (uids.length === 0) return [];
-      const slice = uids.slice(-Math.min(limit, 200)).reverse();
-      return await this.fetchRange(client, slice.join(","), true);
+      const slice = uids.slice(-Math.min(limit, 200));
+      return sortNewestFirst(
+        await this.fetchRange(client, slice.join(","), true)
+      );
     } finally {
       lock.release();
     }
@@ -203,8 +208,10 @@ export class ImapClient {
         uid: msg.uid as number,
         seq: msg.seq as number,
         flags: Array.from(msg.flags ?? []),
-        date:
-          (msg.internalDate as Date | undefined)?.toISOString() ?? null,
+        // INTERNALDATE first (it is the server's own receive time and cannot be
+        // forged by the sender), falling back to the parsed `Date:` header only
+        // if the server handed us something unusable. Never throws.
+        date: toIsoOrNull(msg.internalDate) ?? toIsoOrNull(parsed.date),
         subject: parsed.subject ?? null,
         from: parsed.from?.text ?? null,
         to: Array.isArray(parsed.to)
@@ -305,7 +312,14 @@ export class ImapClient {
       bodyParts: ["1"],
     };
     for await (const msg of client.fetch(range, fetchOpts, { uid: byUid })) {
-      out.push(summarize(msg));
+      // Per-message isolation: one corrupt message must never take down the
+      // whole listing. `summarize` is already total with respect to dates, so
+      // this only catches unexpected damage in other envelope fields.
+      try {
+        out.push(summarize(msg));
+      } catch (err) {
+        out.push(degradedSummary(msg, err));
+      }
     }
     return out;
   }
@@ -332,7 +346,63 @@ function addrText(
   );
 }
 
-function summarize(msg: FetchMessageObject): MessageSummary {
+/**
+ * Order message summaries newest-first, i.e. by descending UID.
+ *
+ * IMAP UIDs are strictly ascending in order of arrival, so descending UID is
+ * "newest first" in the same sense the sequence-number path already used. The
+ * order in which a server emits untagged FETCH responses is NOT guaranteed to
+ * follow the order of the requested sequence set — most servers answer in
+ * ascending sequence order whatever you asked for — so the ordering has to be
+ * re-established here rather than assumed from the fetch.
+ *
+ * Entries with no usable UID (a message that could only be summarised in
+ * degraded form) are parked at the end instead of poisoning the comparison.
+ */
+export function sortNewestFirst(list: MessageSummary[]): MessageSummary[] {
+  return [...list].sort((a, b) => {
+    const ua = Number.isFinite(a?.uid) ? (a.uid as number) : -Infinity;
+    const ub = Number.isFinite(b?.uid) ? (b.uid as number) : -Infinity;
+    if (ua === ub) return 0;
+    return ub - ua;
+  });
+}
+
+/**
+ * Last-resort summary for a message whose envelope could not be read at all.
+ *
+ * Keeps the UID visible so the message stays inspectable and movable instead of
+ * silently disappearing from the mailbox listing.
+ */
+function degradedSummary(
+  msg: FetchMessageObject,
+  err: unknown
+): MessageSummary {
+  console.error(
+    JSON.stringify({
+      ts: new Date().toISOString(),
+      level: "warn",
+      msg: "failed to summarize message; returning degraded entry",
+      uid: msg?.uid ?? null,
+      seq: msg?.seq ?? null,
+      error: err instanceof Error ? err.message : String(err),
+    })
+  );
+  return {
+    uid: msg?.uid as number,
+    seq: msg?.seq as number,
+    flags: Array.from(msg?.flags ?? []),
+    date: toIsoOrNull(msg?.internalDate),
+    subject: null,
+    from: null,
+    to: null,
+    cc: null,
+    size: null,
+    preview: null,
+  };
+}
+
+export function summarize(msg: FetchMessageObject): MessageSummary {
   const env = msg.envelope;
   // Try to grab a short text preview from bodyParts if present.
   let preview: string | null = null;
@@ -348,7 +418,9 @@ function summarize(msg: FetchMessageObject): MessageSummary {
     uid: msg.uid as number,
     seq: msg.seq as number,
     flags: Array.from(msg.flags ?? []),
-    date: env?.date ? new Date(env.date).toISOString() : null,
+    // `env.date` is typed as `Date` by imapflow, but it hands back the raw
+    // header string whenever that header failed to parse — hence the guard.
+    date: safeMessageDate(env?.date, msg.internalDate),
     subject: env?.subject ?? null,
     from: addrText(env?.from),
     to: addrText(env?.to),
